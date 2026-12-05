@@ -2,7 +2,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import mongoose from "mongoose";
 import { FullStackContactModel, normalizeFullStackContactStatus } from "../../infrastructure/database/fullStackContact/fullStackContactModel";
 import { authMiddleware } from "../middleware/authMiddleware";
-import { newInStatusCondition } from "../../infrastructure/database/shared/statusTiming";
+import { newInStatusCondition, NEW_IN_STATUS_WINDOW_MS } from "../../infrastructure/database/shared/statusTiming";
 import { fssAttachmentStore } from "../../infrastructure/middleware/attachmentUpload";
 import { createAttachmentHandlers } from "../controllers/attachmentHandlers";
 import { fixNoteGrammar, NoteGrammarError } from "../../infrastructure/external/noteGrammarFixer";
@@ -137,6 +137,8 @@ adminFullStackContactRouter.get("/", async (req: Request, res: Response, next: N
     }
 
     const skip = (page - 1) * limit;
+    // Contacts that entered their status in the last 24 hours (the "New" tag) come first, except Lost ones.
+    const newSince = new Date(Date.now() - NEW_IN_STATUS_WINDOW_MS);
 
     const [contacts, filteredTotal, total, pendingCount, contactedCount, needFollowUpCount, convertedCount, newCount, rawServices, rawStates] = await Promise.all([
       FullStackContactModel.aggregate([
@@ -152,12 +154,24 @@ adminFullStackContactRouter.get("/", async (req: Request, res: Response, next: N
                 default: STATUS_PRIORITY.length,
               },
             },
+            newAt: {
+              $cond: [
+                {
+                  $and: [
+                    { $gte: [{ $ifNull: ["$statusChangedAt", new Date(0)] }, newSince] },
+                    { $ne: ["$status", "Lost"] },
+                  ],
+                },
+                "$statusChangedAt",
+                null,
+              ],
+            },
           },
         },
-        { $sort: { statusRank: 1, createdAt: -1, _id: -1 } },
+        { $sort: { newAt: -1, statusRank: 1, createdAt: -1, _id: -1 } },
         { $skip: skip },
         { $limit: limit },
-        { $project: { statusRank: 0 } },
+        { $project: { statusRank: 0, newAt: 0 } },
       ]).then((docs) =>
         FullStackContactModel.populate(docs, {
           path: "assignedTo",
