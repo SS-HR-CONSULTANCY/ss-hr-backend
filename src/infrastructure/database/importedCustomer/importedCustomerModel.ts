@@ -26,6 +26,7 @@ export interface IImportedCustomer extends Document {
 export const IMPORTED_CUSTOMER_STATUSES = [
   'Pending',
   'Need Follow Up',
+  'Hold',
   'Not Interested',
   'Processing Application',
   'Completed',
