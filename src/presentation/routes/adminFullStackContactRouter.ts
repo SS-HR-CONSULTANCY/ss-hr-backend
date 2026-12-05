@@ -1,11 +1,22 @@
 import { Router, Request, Response, NextFunction } from "express";
 import mongoose from "mongoose";
-import { FullStackContactModel } from "../../infrastructure/database/fullStackContact/fullStackContactModel";
+import { FullStackContactModel, normalizeFullStackContactStatus } from "../../infrastructure/database/fullStackContact/fullStackContactModel";
 import { authMiddleware } from "../middleware/authMiddleware";
+import { newInStatusCondition } from "../../infrastructure/database/shared/statusTiming";
+import { fssAttachmentStore } from "../../infrastructure/middleware/attachmentUpload";
+import { createAttachmentHandlers } from "../controllers/attachmentHandlers";
 
 export const adminFullStackContactRouter = Router();
 
 adminFullStackContactRouter.use(authMiddleware);
+
+// Map retired statuses (e.g. "Contacted") sent by older clients to their replacement.
+adminFullStackContactRouter.use((req: Request, _res: Response, next: NextFunction) => {
+  if (req.body && typeof req.body.status === "string") {
+    req.body.status = normalizeFullStackContactStatus(req.body.status);
+  }
+  next();
+});
 
 // Normalise a single id / array of ids from the request into unique ObjectIds (invalid values dropped)
 const toObjectIds = (input: unknown): mongoose.Types.ObjectId[] => {
@@ -19,7 +30,7 @@ const toObjectIds = (input: unknown): mongoose.Types.ObjectId[] => {
 };
 
 // List order: statuses earlier in this array appear first (anything else goes last)
-const STATUS_PRIORITY = ["In Discussion", "Need Follow Up", "Pending", "Contacted", "Lost", "Completed"];
+const STATUS_PRIORITY = ["In Discussion", "Need Follow Up", "Pending", "Lost", "Completed"];
 
 // Find an existing contact whose client/company name matches (case-insensitive, extra spaces ignored)
 const escapeRegex = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -109,7 +120,7 @@ adminFullStackContactRouter.get("/", async (req: Request, res: Response, next: N
 
     const listQuery: any = { ...query };
     if (status && status !== "all") {
-      listQuery.status = status;
+      listQuery.status = normalizeFullStackContactStatus(status);
     }
     if (service && service !== "all") {
       listQuery.service = service;
@@ -117,10 +128,14 @@ adminFullStackContactRouter.get("/", async (req: Request, res: Response, next: N
     if (state && state !== "all") {
       listQuery.state = state;
     }
+    // "New" filter: entered its current status within the last 24 hours (combines with the status filter).
+    if (req.query.newOnly === "true") {
+      Object.assign(listQuery, newInStatusCondition());
+    }
 
     const skip = (page - 1) * limit;
 
-    const [contacts, filteredTotal, total, pendingCount, contactedCount, needFollowUpCount, convertedCount, rawServices, rawStates] = await Promise.all([
+    const [contacts, filteredTotal, total, pendingCount, contactedCount, needFollowUpCount, convertedCount, newCount, rawServices, rawStates] = await Promise.all([
       FullStackContactModel.aggregate([
         { $match: listQuery },
         {
@@ -149,9 +164,11 @@ adminFullStackContactRouter.get("/", async (req: Request, res: Response, next: N
       FullStackContactModel.countDocuments(listQuery),
       FullStackContactModel.countDocuments(query),
       FullStackContactModel.countDocuments({ ...query, status: "Pending" }),
-      FullStackContactModel.countDocuments({ ...query, status: "Contacted" }),
+      // "Contacted" is no longer a status: count every contact that has been reached (moved off Pending).
+      FullStackContactModel.countDocuments({ ...query, status: { $nin: ["Pending", null, ""] } }),
       FullStackContactModel.countDocuments({ ...query, status: "Need Follow Up" }),
       FullStackContactModel.countDocuments({ ...query, status: { $in: ["Converted", "Completed"] } }),
+      FullStackContactModel.countDocuments({ ...query, ...newInStatusCondition() }),
       FullStackContactModel.distinct("service"),
       FullStackContactModel.distinct("state", { state: { $exists: true, $nin: ["", null] } }),
     ]);
@@ -181,6 +198,7 @@ adminFullStackContactRouter.get("/", async (req: Request, res: Response, next: N
           contacted: contactedCount,
           needFollowUp: needFollowUpCount,
           converted: convertedCount,
+          newCount,
           statusCounts,
         },
       },
@@ -262,6 +280,7 @@ adminFullStackContactRouter.post("/", async (req: Request, res: Response, next: 
       projectDescription: projectDescription ? projectDescription.trim() : "",
       website: website ? website.trim() : "",
       status,
+      statusChangedAt: new Date(),
       comment: comment ? comment.trim() : "",
       scheduledDate: scheduledDate ? new Date(scheduledDate) : undefined,
       assignedTo: toObjectIds(assignedTo),
@@ -336,6 +355,7 @@ adminFullStackContactRouter.put("/:id", async (req: Request, res: Response, next
         by: (req.user as any)?.username || "Admin",
       });
       contact.status = status;
+      contact.statusChangedAt = new Date();
     }
     if (assignedTo !== undefined) {
       contact.assignedTo = toObjectIds(assignedTo);
@@ -399,6 +419,7 @@ adminFullStackContactRouter.patch("/:id/telecall", async (req: Request, res: Res
         by: actor,
       });
       contact.status = status;
+      contact.statusChangedAt = new Date();
     }
 
     if (comment && comment.trim() && comment.trim() !== (contact.comment || "").trim()) {
@@ -482,12 +503,29 @@ adminFullStackContactRouter.patch("/:id/assign", async (req: Request, res: Respo
 adminFullStackContactRouter.delete("/:id", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
-    await FullStackContactModel.findByIdAndDelete(id);
+    const deleted = await FullStackContactModel.findByIdAndDelete(id);
+    // Remove the contact's attachment files from disk too.
+    await Promise.all((deleted?.attachments || []).map((a) => fssAttachmentStore.removeFile(a.fileName)));
     res.status(200).json({ success: true, message: "Contact deleted successfully" });
   } catch (error) {
     next(error);
   }
 });
+
+// Call recordings / chat screenshots (multipart field "files", optional "note")
+const fssAttachments = createAttachmentHandlers({
+  model: FullStackContactModel,
+  store: fssAttachmentStore,
+  logEntry: (req, text, at) => ({
+    type: "comment",
+    from: "",
+    to: text,
+    at,
+    by: (req.user as any)?.username || (req.user as any)?.fullName || "Admin",
+  }),
+});
+adminFullStackContactRouter.post("/:id/attachments", fssAttachments.upload);
+adminFullStackContactRouter.delete("/:id/attachments/:attachmentId", fssAttachments.remove);
 
 // POST /parse-leads - Convert pasted Google Maps results into structured leads using OpenAI
 adminFullStackContactRouter.post("/parse-leads", async (req: Request, res: Response, next: NextFunction) => {
@@ -753,6 +791,7 @@ adminFullStackContactRouter.post("/bulk", async (req: Request, res: Response, ne
       state: String(v.state || "").trim(),
       projectDescription: String(v.projectDescription || "").trim(),
       status: "Pending",
+      statusChangedAt: new Date(),
       activityLog: [{ type: "status", from: "", to: "Pending (imported)", at: new Date(), by }],
     }));
 

@@ -1,7 +1,8 @@
 import { Request, Response } from "express";
 import mongoose from "mongoose";
-import { ImportedCustomerModel } from "../../infrastructure/database/importedCustomer/importedCustomerModel";
+import { ImportedCustomerModel, IMPORTED_CUSTOMER_STATUSES, normalizeImportedCustomerStatus } from "../../infrastructure/database/importedCustomer/importedCustomerModel";
 import { SystemUserModel } from "../../infrastructure/database/systemUser/systemUserModel";
+import { newInStatusCondition } from "../../infrastructure/database/shared/statusTiming";
 import { openaiConfig } from "../../config/env";
 
 export const importedCustomerController = {
@@ -31,7 +32,8 @@ export const importedCustomerController = {
               },
               $setOnInsert: {
                 status: 'Pending',
-                isNewLead: true
+                isNewLead: true,
+                statusChangedAt: new Date()
               }
             },
             upsert: true
@@ -154,11 +156,13 @@ export const importedCustomerController = {
       if (status && status !== 'all') {
         if (status === 'Pending') {
           listQuery.status = { $in: ['Pending', null, ''] };
-        } else if (status === 'Re-contacted' || status === 'Recontacted') {
-          listQuery.status = { $in: ['Re-contacted', 'Recontacted'] };
         } else {
-          listQuery.status = status;
+          listQuery.status = normalizeImportedCustomerStatus(status);
         }
+      }
+      // "New" filter: entered its current status within the last 24 hours (combines with the status filter).
+      if (req.query.newOnly === 'true') {
+        Object.assign(listQuery, newInStatusCondition());
       }
       if (state && state !== 'all') {
         const escapedState = state.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -170,7 +174,7 @@ export const importedCustomerController = {
           if: {
             $in: [
               { $toLower: { $ifNull: ["$status", ""] } },
-              ["not interested", "rejected application"]
+              ["not interested"]
             ]
           },
           then: 1,
@@ -203,11 +207,13 @@ export const importedCustomerController = {
       const total = await ImportedCustomerModel.countDocuments(query);
 
       const pendingCount = await ImportedCustomerModel.countDocuments({ ...query, status: 'Pending' });
-      const contactedCount = await ImportedCustomerModel.countDocuments({ ...query, status: 'Contacted' });
+      // "Contacted" is no longer a status: count every lead that has been reached (moved off Pending).
+      const contactedCount = await ImportedCustomerModel.countDocuments({ ...query, status: { $nin: ['Pending', null, ''] } });
       const needFollowUpCount = await ImportedCustomerModel.countDocuments({ ...query, status: 'Need Follow Up' });
+      const newCount = await ImportedCustomerModel.countDocuments({ ...query, ...newInStatusCondition() });
 
       // Per-status counts for the status filter buttons (same scope as the stats, ignoring the status filter).
-      // Normalised the same way the status filter matches: empty/null → Pending, Recontacted → Re-contacted.
+      // Normalised the same way the status filter matches: empty/null → Pending, retired statuses → their replacement.
       const statusAgg = await ImportedCustomerModel.aggregate([
         { $match: query },
         { $group: { _id: '$status', count: { $sum: 1 } } }
@@ -216,7 +222,7 @@ export const importedCustomerController = {
       for (const row of statusAgg) {
         let key = row._id as string | null;
         if (!key) key = 'Pending';
-        else if (key === 'Recontacted') key = 'Re-contacted';
+        else key = normalizeImportedCustomerStatus(key);
         statusCounts[key] = (statusCounts[key] || 0) + row.count;
       }
 
@@ -262,7 +268,7 @@ export const importedCustomerController = {
         }
       }
 
-      // Count status changes from Pending to Contacted today
+      // Count first contacts today: status changes from Pending to any other status
       const callsAgg = await ImportedCustomerModel.aggregate([
         {
           $match: {
@@ -275,7 +281,7 @@ export const importedCustomerController = {
           $match: {
             'activityLog.type': 'status',
             'activityLog.from': { $in: ['Pending', 'pending', '', null] },
-            'activityLog.to': { $regex: /^contacted$/i },
+            'activityLog.to': { $nin: ['Pending', 'pending', '', null] },
             'activityLog.at': { $gte: dayRangeStart, $lte: dayRangeEnd }
           }
         },
@@ -284,7 +290,7 @@ export const importedCustomerController = {
 
       const fallbackCount = await ImportedCustomerModel.countDocuments({
         ...callsScope,
-        status: 'Contacted',
+        status: { $nin: ['Pending', null, ''] },
         updatedAt: { $gte: dayRangeStart, $lte: dayRangeEnd },
         $or: [
           { activityLog: { $exists: false } },
@@ -326,6 +332,7 @@ export const importedCustomerController = {
             contacted: contactedCount,
             needFollowUp: needFollowUpCount,
             myCallsToday: myCallsTodayCount,
+            newCount,
             statusCounts
           }
         }
@@ -339,10 +346,16 @@ export const importedCustomerController = {
   updateTelecallStatus: async (req: Request, res: Response) => {
     try {
       const { id } = req.params;
-      const { status, comment, scheduledDate, state, assignedTo } = req.body;
+      const { comment, scheduledDate, state, assignedTo } = req.body;
+      let { status } = req.body;
       
       const updateData: any = {};
       if (status !== undefined) {
+        status = normalizeImportedCustomerStatus(status);
+        if (!IMPORTED_CUSTOMER_STATUSES.includes(status)) {
+          res.status(400).json({ success: false, message: `Invalid status: ${status}` });
+          return;
+        }
         updateData.status = status;
         if (status !== "Pending") {
           updateData.isNewLead = false;
@@ -376,6 +389,7 @@ export const importedCustomerController = {
         : undefined;
 
       if (status !== undefined && status !== existing.status) {
+        updateData.statusChangedAt = now;
         activities.push({
           type: "status",
           from: existing.status || "Pending",
@@ -574,7 +588,7 @@ export const importedCustomerController = {
         {
           $match: {
             scheduledDate: { $lt: todayStart },
-            status: { $in: ["Pending", "Contacted", "Re-contacted", "Recontacted", "Need Follow Up", null, ""] }
+            status: { $in: ["Pending", "Need Follow Up", null, ""] }
           }
         },
         {
@@ -608,7 +622,7 @@ export const importedCustomerController = {
         let needFollowUp = 0;
         let processingApplication = 0;
         let completed = 0;
-        let rejectedApplication = 0;
+        const rejectedApplication = 0; // status retired (merged into Not Interested); kept for response shape
         let notInterested = 0;
 
         statusAggregation.forEach((row) => {
@@ -617,16 +631,19 @@ export const importedCustomerController = {
             totalAssigned += count;
             const status = row._id.status;
             if (!status || status === "Pending") pending += count;
-            else if (status === "Contacted" || status === "Re-contacted" || status === "Recontacted") contacted += count;
-            else if (status === "Need Follow Up") needFollowUp += count;
-            else if (status === "Processing Application") processingApplication += count;
-            else if (status === "Completed") completed += count;
-            else if (status === "Rejected Application") rejectedApplication += count;
-            else if (status === "Not Interested") notInterested += count;
+            else {
+              // "Contacted" = every lead reached (moved off Pending).
+              contacted += count;
+              const normalized = normalizeImportedCustomerStatus(status);
+              if (normalized === "Need Follow Up") needFollowUp += count;
+              else if (normalized === "Processing Application") processingApplication += count;
+              else if (normalized === "Completed") completed += count;
+              else if (normalized === "Not Interested") notInterested += count;
+            }
           }
         });
 
-        const activeEngaged = contacted + needFollowUp + processingApplication + completed;
+        const activeEngaged = needFollowUp + processingApplication + completed;
         const contactRate = totalAssigned > 0 ? Math.round((activeEngaged / totalAssigned) * 100) : 0;
         const conversionRate = totalAssigned > 0 ? Math.round((completed / totalAssigned) * 100) : 0;
 
@@ -656,9 +673,12 @@ export const importedCustomerController = {
           unassignedTotal += count;
           const status = row._id.status;
           if (!status || status === "Pending") unassignedPending += count;
-          else if (status === "Contacted" || status === "Re-contacted" || status === "Recontacted") unassignedContacted += count;
-          else if (status === "Need Follow Up") unassignedNeedFollowUp += count;
-          else if (status === "Completed") unassignedCompleted += count;
+          else {
+            unassignedContacted += count;
+            const normalized = normalizeImportedCustomerStatus(status);
+            if (normalized === "Need Follow Up") unassignedNeedFollowUp += count;
+            else if (normalized === "Completed") unassignedCompleted += count;
+          }
         }
       });
 
