@@ -7,7 +7,7 @@ export const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024; // 50MB: long call recordi
 export const ATTACHMENT_MAX_FILES = 10;
 
 // Some phones/browsers report call recordings with a generic mimetype, so the extension also counts.
-const AUDIO_EXT = new Set([".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".amr", ".3gp", ".webm", ".flac", ".wma"]);
+const AUDIO_EXT = new Set([".mp3", ".mp4", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".amr", ".3gp", ".webm", ".flac", ".wma"]);
 const IMAGE_EXT = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".bmp"]);
 
 export const getAttachmentKind = (file: { mimetype: string; originalname: string }): "audio" | "image" | null => {
