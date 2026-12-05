@@ -6,7 +6,7 @@ import { newInStatusCondition, NEW_IN_STATUS_WINDOW_MS } from "../../infrastruct
 import { fssAttachmentStore } from "../../infrastructure/middleware/attachmentUpload";
 import { createAttachmentHandlers } from "../controllers/attachmentHandlers";
 import { fixNoteGrammar, NoteGrammarError } from "../../infrastructure/external/noteGrammarFixer";
-import { NotificationModel } from "../../infrastructure/database/notification/notificationModel";
+import { NotificationModel, buildAssignmentTitle } from "../../infrastructure/database/notification/notificationModel";
 import { SystemUserModel } from "../../infrastructure/database/systemUser/systemUserModel";
 
 export const adminFullStackContactRouter = Router();
@@ -33,7 +33,7 @@ const toObjectIds = (input: unknown): mongoose.Types.ObjectId[] => {
 };
 
 // List order: statuses earlier in this array appear first (anything else goes last)
-const STATUS_PRIORITY = ["In Discussion", "Need Follow Up", "Pending", "Lost", "Completed"];
+const STATUS_PRIORITY = ["In Discussion", "Need Follow Up", "Pending", "Hold", "Lost", "Completed"];
 
 // Find an existing contact whose client/company name matches (case-insensitive, extra spaces ignored)
 const escapeRegex = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -555,8 +555,8 @@ adminFullStackContactRouter.patch("/:id/assign", async (req: Request, res: Respo
         added.map((recipient) => ({
           recipient,
           type: "fss_assignment",
-          title: `${actorName} assigned you a lead`,
-          message: note ? `${leadName}: ${note}` : `${leadName} (${contact.status}) needs your follow-up.`,
+          title: buildAssignmentTitle(actorName, leadName, contact.scheduledDate),
+          message: note || "",
           link: `full-stack-solutions?open=${contact._id}`,
           contactId: contact._id,
           actor: actor?._id,

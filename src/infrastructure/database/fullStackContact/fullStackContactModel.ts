@@ -32,7 +32,7 @@ export interface IFullStackContact extends Document {
   projectDescription?: string;
   website?: string;
   websiteAudit?: IWebsiteAudit;
-  status: 'Pending' | 'Need Follow Up' | 'In Discussion' | 'Quotation Sent' | 'Converted' | 'Completed' | 'Lost';
+  status: 'Pending' | 'Need Follow Up' | 'In Discussion' | 'Hold' | 'Quotation Sent' | 'Converted' | 'Completed' | 'Lost';
   comment?: string;
   scheduledDate?: Date;
   scheduledAt?: Date;
@@ -86,7 +86,7 @@ const FullStackContactSchema = new Schema<IFullStackContact>(
     websiteAudit: { type: WebsiteAuditSchema, default: null },
     status: {
       type: String,
-      enum: ['Pending', 'Need Follow Up', 'In Discussion', 'Quotation Sent', 'Converted', 'Completed', 'Lost'],
+      enum: ['Pending', 'Need Follow Up', 'In Discussion', 'Hold', 'Quotation Sent', 'Converted', 'Completed', 'Lost'],
       default: 'Pending',
     },
     comment: { type: String, trim: true, default: '' },

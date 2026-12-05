@@ -5,6 +5,7 @@ import logger from "./infrastructure/logger/logger";
 import { ImportedCustomerModel, migrateRetiredImportedCustomerStatuses } from "./infrastructure/database/importedCustomer/importedCustomerModel";
 import { FullStackContactModel, migrateRetiredFullStackContactStatuses } from "./infrastructure/database/fullStackContact/fullStackContactModel";
 import { backfillStatusChangedAt } from "./infrastructure/database/shared/statusTiming";
+import { migrateOldAssignmentNotifications } from "./infrastructure/database/notification/notificationModel";
 
 const port = parseInt(appConfig.port || "5000", 10);
 
@@ -33,6 +34,13 @@ async function startServer() {
       }
     } catch (error) {
       logger.error("Status time backfill failed:", error);
+    }
+
+    try {
+      const rewritten = await migrateOldAssignmentNotifications();
+      if (rewritten > 0) logger.info(`Rewrote ${rewritten} old assignment notifications`);
+    } catch (error) {
+      logger.error("Notification migration failed:", error);
     }
 
     const server = socketServer.listen(port, () => {
