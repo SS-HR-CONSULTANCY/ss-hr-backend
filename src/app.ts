@@ -33,6 +33,7 @@ import systemUserRouter from './presentation/routes/systemUserRouter';
 import { adminFullStackContactRouter } from './presentation/routes/adminFullStackContactRouter';
 import { adminDailyDutyRouter } from './presentation/routes/adminDailyDutyRouter';
 import { adminStaffDashboardRouter } from './presentation/routes/adminStaffDashboardRouter';
+import { notificationRouter } from './presentation/routes/notificationRouter';
 
 const app = express();
 
@@ -119,6 +120,7 @@ app.use('/api/imported-customers', importedCustomerRouter);
 app.use('/api/admin/full-stack-contacts', adminFullStackContactRouter);
 app.use('/api/admin/daily-duties', adminDailyDutyRouter);
 app.use('/api/admin/staff-dashboard', adminStaffDashboardRouter);
+app.use('/api/admin/notifications', notificationRouter);
 
 app.get('/api/health', (req, res) => {
   res.status(200).json({

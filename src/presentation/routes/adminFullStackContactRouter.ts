@@ -5,6 +5,9 @@ import { authMiddleware } from "../middleware/authMiddleware";
 import { newInStatusCondition } from "../../infrastructure/database/shared/statusTiming";
 import { fssAttachmentStore } from "../../infrastructure/middleware/attachmentUpload";
 import { createAttachmentHandlers } from "../controllers/attachmentHandlers";
+import { fixNoteGrammar, NoteGrammarError } from "../../infrastructure/external/noteGrammarFixer";
+import { NotificationModel } from "../../infrastructure/database/notification/notificationModel";
+import { SystemUserModel } from "../../infrastructure/database/systemUser/systemUserModel";
 
 export const adminFullStackContactRouter = Router();
 
@@ -463,11 +466,37 @@ adminFullStackContactRouter.patch("/:id/telecall", async (req: Request, res: Res
   }
 });
 
-// PATCH /:id/assign - Assign contact to one or more staff members (staffIds replaces the whole list)
+// GET /:id - One contact (used to open a lead from a notification). Staff only see their own leads.
+adminFullStackContactRouter.get("/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      res.status(404).json({ success: false, message: "Contact not found" });
+      return;
+    }
+    const contact = await FullStackContactModel.findById(id).populate("assignedTo", "fullName username role");
+    const isStaff = req.user?.role === "staff";
+    const mine = (contact?.assignedTo || []).some((s: any) => String(s?._id ?? s) === req.user?.userId);
+    if (!contact || (isStaff && !mine)) {
+      res.status(404).json({ success: false, message: "Contact not found or no longer assigned to you" });
+      return;
+    }
+    res.status(200).json({ success: true, data: contact });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// PATCH /:id/assign - Assign contact to one or more staff members (staffIds replaces the whole list).
+// Staff may only reassign leads they are on (to hand a lead over to a colleague). Newly added
+// staff get an in-app notification, with the optional note.
 adminFullStackContactRouter.patch("/:id/assign", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
     const staffIds = toObjectIds(req.body.staffIds ?? req.body.staffId);
+    const note = typeof req.body.note === "string" ? req.body.note.trim().slice(0, 500) : "";
+    const actorId = req.user?.userId;
+    const isStaff = req.user?.role === "staff";
 
     const contact = await FullStackContactModel.findById(id);
     if (!contact) {
@@ -475,18 +504,53 @@ adminFullStackContactRouter.patch("/:id/assign", async (req: Request, res: Respo
       return;
     }
 
-    const previousStaff = contact.assignedTo?.length ? contact.assignedTo.map(String).join(", ") : "Unassigned";
-    contact.assignedTo = staffIds;
+    const previousIds: string[] = (contact.assignedTo || []).map(String);
+    if (isStaff && !previousIds.includes(String(actorId))) {
+      res.status(403).json({ success: false, message: "You can only assign leads that are assigned to you" });
+      return;
+    }
+    if (isStaff && staffIds.length === 0) {
+      res.status(400).json({ success: false, message: "Choose a staff member to assign this lead to" });
+      return;
+    }
 
+    const actor = actorId && mongoose.Types.ObjectId.isValid(actorId)
+      ? await SystemUserModel.findById(actorId).select("fullName username").lean()
+      : null;
+    const actorName = actor?.fullName || actor?.username || "Admin";
+
+    contact.assignedTo = staffIds;
     contact.activityLog.push({
       type: "assignment",
-      from: previousStaff,
+      from: previousIds.length ? previousIds.join(", ") : "Unassigned",
       to: staffIds.length ? staffIds.map(String).join(", ") : "Unassigned",
       at: new Date(),
-      by: (req.user as any)?.username || "Admin",
+      by: actorName,
     });
+    if (note) {
+      contact.activityLog.push({ type: "comment", from: "", to: `Handover note: ${note}`, at: new Date(), by: actorName });
+    }
 
     await contact.save();
+
+    // Notify staff who were not on the lead before (never the person making the change).
+    const added = staffIds.filter((s) => !previousIds.includes(String(s)) && String(s) !== String(actorId));
+    if (added.length) {
+      const leadName = contact.companyName || contact.name;
+      await NotificationModel.insertMany(
+        added.map((recipient) => ({
+          recipient,
+          type: "fss_assignment",
+          title: `${actorName} assigned you a lead`,
+          message: note ? `${leadName}: ${note}` : `${leadName} (${contact.status}) needs your follow-up.`,
+          link: `full-stack-solutions?open=${contact._id}`,
+          contactId: contact._id,
+          actor: actor?._id,
+          actorName,
+        }))
+      ).catch((err) => console.error("Failed to create assignment notifications:", err));
+    }
+
     const populated = await contact.populate("assignedTo", "fullName username role");
 
     res.status(200).json({
@@ -675,76 +739,21 @@ adminFullStackContactRouter.post("/format-audit-report", async (req: Request, re
   }
 });
 
-// POST /summarize-comment - Summarize telesales call notes or WhatsApp chat with a business client (B2B Full Stack Solutions)
+// POST /summarize-comment - AI corrects grammar and formatting of the note (no summarising, no lead context)
 adminFullStackContactRouter.post("/summarize-comment", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const rawContent = typeof req.body?.content === "string" ? req.body.content.trim() : "";
-    const companyName = typeof req.body?.companyName === "string" ? req.body.companyName.trim() : "";
-    const website = typeof req.body?.website === "string" ? req.body.website.trim() : "";
-    const status = typeof req.body?.status === "string" ? req.body.status.trim() : "";
-    const scheduledDate = typeof req.body?.scheduledDate === "string" ? req.body.scheduledDate.trim() : "";
-
     if (!rawContent) {
-      res.status(400).json({ success: false, message: "Content is required for summarization" });
+      res.status(400).json({ success: false, message: "Content is required" });
       return;
     }
-
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-      res.status(500).json({ success: false, message: "OPENAI_API_KEY is not configured" });
-      return;
-    }
-
-    const systemPrompt =
-      'You are an expert telesales CRM assistant for "Full Stack Solutions" (a modern software development and web design agency). You summarize telesales call remarks or WhatsApp chats with business clients (companies, NOT job candidates).\n\nSummarize the notes as BULLET POINTS only. Each bullet starts with one relevant emoji icon and a space (NOT a dash), and is one short, simple line (max ~12 words).\nKey Rules:\n1. COVER EVERY distinct fact, request and action in the notes — one bullet each. Never drop anything the user wrote (e.g. callback timing, things to send/share, decisions, objections). Do not add a fixed number of bullets; use as many as the notes need (usually 2 to 6).\n1b. ORDER MATTERS: the FIRST bullet must be the MAIN POINT — the specific subject, request, requirement, decision or blocker the conversation is actually about (e.g. "Discuss Agoda API configuration support", "Needs to discuss with partner", "Wants a quote for a booking website", "Refused the offer"). It is shown alone in a list view so the team understands the lead at a glance. The scheduled follow-up date or call time must NEVER be the first bullet unless it is the only fact; put it LAST. Generic statements (e.g. "opportunity identified for web development services") must NOT be written at all unless the notes say it, and never come before the main point.\n2. Keep timing words exactly as written (e.g. "tomorrow evening", "next Monday"); do not invent exact dates or times.\n3. NEVER write a bullet about the website or about having no website UNLESS the call notes text itself explicitly says so (e.g. "no website"). Do NOT infer it from a missing Website field. Do not add generic sales-opportunity bullets either. If the notes do say there is no website, state it plainly, e.g. "🌐 There is no website for Crystal Homes".\n4. If the client must consult someone (partner, boss, family) first, add e.g. "🤝 Needs to discuss with partner for final confirmation".\n5. NO DUPLICATES: every fact appears in exactly ONE bullet. Calls, follow-ups, callbacks and scheduled dates are ONE single bullet at the end — never write both "Scheduled call" and "Follow-up" bullets. The notes may already contain bullets or lines from an earlier summary: merge and rewrite them, never repeat them. If the Scheduled Follow-up field has a date, that date is authoritative: use it (and ignore any different older date in the notes), e.g. "📞 Scheduled call on 25-11-2026" (merge with call-timing words from the notes, e.g. "Call tomorrow evening - 25-11-2026"). If there is no Scheduled Follow-up date, keep the timing exactly as written. ALWAYS write dates as DD-MM-YYYY (convert from YYYY-MM-DD).\n6. ONLY if the lead status is "Lost" or "Not Interested" (client explicitly refused), add a bullet that the lead is closed with no follow-up needed.\n7. Only include facts in the notes. Use the company name when known; fix obvious spelling mistakes. Output ONLY the bullet lines, one per line, no headings, quotes or extra text.\n\nIcons: 🌐 website, 🤝 partner/decision, 📞 call, 📅 date, 💬 WhatsApp/message, 📄 share profile/documents, 💰 budget, ✅ interested, ❌ not interested.\n\nExample 1 (notes: "no website. wants to ask partner. call on 25 Nov"):\n🤝 Needs to discuss with partner for final confirmation\n🌐 There is no website for Crystal Homes\n📞 Scheduled call on 25-11-2026\n\nExample 2 (notes: "he told to call tomorrow evening. share profile and details on whatsapp"):\n📞 Call tomorrow evening\n💬 Share profile and details on WhatsApp';
-
-    const userPrompt = `Client / Company: ${companyName || "N/A"}\n${website ? `Website: ${website}\n` : ""}Lead Status: ${status || "N/A"}\nScheduled Follow-up: ${scheduledDate || "None"}\n\nCall Notes / Remarks:\n${rawContent}`;
-
-    const aiRes = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        temperature: 0.3,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-        max_tokens: 300,
-      }),
-    });
-
-    if (!aiRes.ok) {
-      const errText = await aiRes.text();
-      console.error("OpenAI FSS summarize-comment error:", errText);
-      res.status(502).json({ success: false, message: "AI summarization failed. Please try again." });
-      return;
-    }
-
-    const aiJson: any = await aiRes.json();
-    let summary = String(aiJson?.choices?.[0]?.message?.content || "").trim();
-    summary = summary.replace(/^#{1,6}\s*/gm, "").replace(/^\s*[-*]\s+/gm, "• ").trim();
-
-    // Enforce a single call/follow-up bullet when a scheduled date exists
-    const schedParsed = scheduledDate ? new Date(scheduledDate) : null;
-    if (schedParsed && !isNaN(schedParsed.getTime())) {
-      const dd = String(schedParsed.getUTCDate()).padStart(2, "0");
-      const mm = String(schedParsed.getUTCMonth() + 1).padStart(2, "0");
-      const dateLine = `📞 Scheduled call on ${dd}-${mm}-${schedParsed.getUTCFullYear()}`;
-      const datePattern = /\d{1,2}[-/.]\d{1,2}[-/.]\d{4}|\d{4}-\d{2}-\d{2}/;
-      const callPattern = /follow[- ]?up|scheduled|call|callback/i;
-      const kept = summary
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l && !(datePattern.test(l) && callPattern.test(l)));
-      summary = [...kept, dateLine].join("\n");
-    }
-
-    res.status(200).json({
-      success: true,
-      data: { summary: summary || rawContent },
-    });
+    const summary = await fixNoteGrammar(rawContent);
+    res.status(200).json({ success: true, data: { summary } });
   } catch (error) {
+    if (error instanceof NoteGrammarError) {
+      res.status(error.status).json({ success: false, message: error.message });
+      return;
+    }
     next(error);
   }
 });
