@@ -31,11 +31,11 @@ const SOURCES: Record<SourceKey, SourceConfig> = {
     key: "platform",
     label: "Contact List",
     converted: ["Completed", "Processing Application"],
-    lost: ["Not Interested", "Rejected Application"],
+    lost: ["Not Interested"],
   },
 };
 
-const FOLLOW_UP_STATUSES = ["Need Follow Up", "Re-contacted", "Recontacted"];
+const FOLLOW_UP_STATUSES = ["Need Follow Up"];
 
 // GET / - Dashboard data for one staff member.
 // Staff always get their own data; admins may pass ?staffId= to look at a specific staff member.

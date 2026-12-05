@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema, Types } from "mongoose";
+import { ContactAttachmentSchema, type ContactAttachmentArray } from "../shared/attachmentSchema";
 
 export interface IFSSActivity {
   type: 'status' | 'comment' | 'schedule' | 'assignment';
@@ -17,6 +18,8 @@ export interface IWebsiteAudit {
   auditedAt?: Date;
 }
 
+export type { IContactAttachment as IFSSAttachment } from "../shared/attachmentSchema";
+
 export interface IFullStackContact extends Document {
   name: string;
   phone: string;
@@ -29,12 +32,14 @@ export interface IFullStackContact extends Document {
   projectDescription?: string;
   website?: string;
   websiteAudit?: IWebsiteAudit;
-  status: 'Pending' | 'Contacted' | 'Need Follow Up' | 'In Discussion' | 'Quotation Sent' | 'Converted' | 'Completed' | 'Lost';
+  status: 'Pending' | 'Need Follow Up' | 'In Discussion' | 'Quotation Sent' | 'Converted' | 'Completed' | 'Lost';
   comment?: string;
   scheduledDate?: Date;
   scheduledAt?: Date;
+  statusChangedAt?: Date;
   assignedTo?: Types.ObjectId | any;
   activityLog: IFSSActivity[];
+  attachments: ContactAttachmentArray;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -81,15 +86,20 @@ const FullStackContactSchema = new Schema<IFullStackContact>(
     websiteAudit: { type: WebsiteAuditSchema, default: null },
     status: {
       type: String,
-      enum: ['Pending', 'Contacted', 'Need Follow Up', 'In Discussion', 'Quotation Sent', 'Converted', 'Completed', 'Lost'],
+      enum: ['Pending', 'Need Follow Up', 'In Discussion', 'Quotation Sent', 'Converted', 'Completed', 'Lost'],
       default: 'Pending',
     },
     comment: { type: String, trim: true, default: '' },
     scheduledDate: { type: Date },
     scheduledAt: { type: Date, index: true },
+    // When the contact entered its current status (drives the 24h "New" tag). No default:
+    // a default would be applied to old documents on read and mark them all as new.
+    statusChangedAt: { type: Date, index: true },
     // Multiple staff can be assigned to one contact. (Legacy single-ObjectId docs are cast to [id] on read.)
     assignedTo: { type: [{ type: Schema.Types.ObjectId, ref: 'SystemUser' }], default: [], index: true },
     activityLog: { type: [FSSActivitySchema], default: [] },
+    // Call recordings and chat screenshots shared with the client.
+    attachments: { type: [ContactAttachmentSchema], default: [] },
   },
   { timestamps: true }
 );
@@ -102,3 +112,25 @@ export const FullStackContactModel = mongoose.model<IFullStackContact>(
   "FullStackContact",
   FullStackContactSchema
 );
+
+// Retired statuses and the status each one now maps to.
+export const FSS_RETIRED_STATUS_MAP: Record<string, string> = {
+  Contacted: 'Need Follow Up',
+};
+
+/** Maps a retired status to its replacement; other values pass through unchanged. */
+export const normalizeFullStackContactStatus = (status: string): string =>
+  FSS_RETIRED_STATUS_MAP[status] ?? status;
+
+/**
+ * Moves contacts still on a retired status to its replacement. Idempotent; runs on server start.
+ * Activity history is left untouched so past status changes still read correctly.
+ */
+export const migrateRetiredFullStackContactStatuses = async (): Promise<Record<string, number>> => {
+  const moved: Record<string, number> = {};
+  for (const [from, to] of Object.entries(FSS_RETIRED_STATUS_MAP)) {
+    const result = await FullStackContactModel.updateMany({ status: from }, { $set: { status: to } });
+    if (result.modifiedCount > 0) moved[`${from} → ${to}`] = result.modifiedCount;
+  }
+  return moved;
+};
