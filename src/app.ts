@@ -34,6 +34,8 @@ import { adminFullStackContactRouter } from './presentation/routes/adminFullStac
 import { adminDailyDutyRouter } from './presentation/routes/adminDailyDutyRouter';
 import { adminStaffDashboardRouter } from './presentation/routes/adminStaffDashboardRouter';
 import { notificationRouter } from './presentation/routes/notificationRouter';
+import { adminTodoRouter } from './presentation/routes/adminTodoRouter';
+import { adminNoteRouter } from './presentation/routes/adminNoteRouter';
 
 const app = express();
 
@@ -121,6 +123,8 @@ app.use('/api/admin/full-stack-contacts', adminFullStackContactRouter);
 app.use('/api/admin/daily-duties', adminDailyDutyRouter);
 app.use('/api/admin/staff-dashboard', adminStaffDashboardRouter);
 app.use('/api/admin/notifications', notificationRouter);
+app.use('/api/admin/todos', adminTodoRouter);
+app.use('/api/admin/notes', adminNoteRouter);
 
 app.get('/api/health', (req, res) => {
   res.status(200).json({
