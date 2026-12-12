@@ -103,7 +103,20 @@ adminFullStackContactRouter.get("/", async (req: Request, res: Response, next: N
       start.setUTCHours(0, 0, 0, 0);
       const end = new Date(scheduledDate);
       end.setUTCHours(23, 59, 59, 999);
-      query.scheduledDate = { $gte: start, $lte: end };
+      if (req.query.includeOverdue === "true") {
+        // "Today" view: scheduled for this day, plus earlier follow-ups that still need action
+        // (otherwise a lead whose date passed without a call silently disappears from the list).
+        query.$and = [
+          {
+            $or: [
+              { scheduledDate: { $gte: start, $lte: end } },
+              { scheduledDate: { $lt: start }, status: { $in: ["Pending", "Need Follow Up"] } },
+            ],
+          },
+        ];
+      } else {
+        query.scheduledDate = { $gte: start, $lte: end };
+      }
     }
 
     if (search) {
@@ -781,7 +794,13 @@ adminFullStackContactRouter.post("/bulk", async (req: Request, res: Response, ne
       return;
     }
 
-    const digits = (p: string) => String(p || "").replace(/\D/g, "");
+    if (items.length > 2000) {
+      res.status(400).json({ success: false, message: "Too many rows (max 2000 per upload)" });
+      return;
+    }
+
+    // Compare numbers by their last 10 digits so "99471 22125", "9947122125" and "+91 99471 22125" match
+    const digits = (p: string) => String(p || "").replace(/\D/g, "").slice(-10);
     const seen = new Set<string>();
     const valid: any[] = [];
     let skippedNoPhone = 0;
@@ -799,10 +818,26 @@ adminFullStackContactRouter.post("/bulk", async (req: Request, res: Response, ne
       valid.push({ ...it, name, phone });
     }
 
-    const existing = await FullStackContactModel.find({ phone: { $in: valid.map((v) => v.phone) } }).select("phone");
-    const existingSet = new Set(existing.map((e) => digits(e.phone)));
+    // Stored numbers are formatted inconsistently, so normalise them all rather than matching exact strings
+    const existing = await FullStackContactModel.find({}, { phone: 1 }).lean();
+    const existingSet = new Set(existing.map((e: any) => digits(e.phone)));
     const toInsert = valid.filter((v) => !existingSet.has(digits(v.phone)));
     const by = (req.user as any)?.username || "Admin";
+
+    // Staff only see contacts assigned to them, so their uploads are assigned to themselves
+    const uploaderId = req.user?.userId;
+    const assignedTo =
+      req.user?.role === "staff" && uploaderId && mongoose.Types.ObjectId.isValid(uploaderId)
+        ? [new mongoose.Types.ObjectId(uploaderId)]
+        : [];
+
+    // Like the Add Contact form, new leads are scheduled for today so they show under "Today"
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+    const toScheduledDate = (value: unknown): Date => {
+      if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return new Date(value);
+      return today;
+    };
 
     const docs = toInsert.map((v) => ({
       name: v.name,
@@ -815,6 +850,8 @@ adminFullStackContactRouter.post("/bulk", async (req: Request, res: Response, ne
       projectDescription: String(v.projectDescription || "").trim(),
       status: "Pending",
       statusChangedAt: new Date(),
+      scheduledDate: toScheduledDate(v.scheduledDate),
+      assignedTo,
       activityLog: [{ type: "status", from: "", to: "Pending (imported)", at: new Date(), by }],
     }));
 
