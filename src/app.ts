@@ -36,6 +36,7 @@ import { adminStaffDashboardRouter } from './presentation/routes/adminStaffDashb
 import { notificationRouter } from './presentation/routes/notificationRouter';
 import { adminTodoRouter } from './presentation/routes/adminTodoRouter';
 import { adminNoteRouter } from './presentation/routes/adminNoteRouter';
+import { getUploadStaticMime, serveGridFsUpload } from './infrastructure/database/shared/attachmentGridFs';
 
 const app = express();
 
@@ -74,21 +75,6 @@ app.use(cors({
 app.use(compression());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true }));
-const UPLOAD_AUDIO_MIME_BY_EXT: Record<string, string> = {
-  '.m4a': 'audio/mp4',
-  '.aac': 'audio/aac',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.ogg': 'audio/ogg',
-  '.oga': 'audio/ogg',
-  '.opus': 'audio/ogg',
-  '.amr': 'audio/amr',
-  '.3gp': 'audio/3gpp',
-  '.webm': 'audio/webm',
-  '.flac': 'audio/flac',
-  '.wma': 'audio/x-ms-wma',
-};
-
 app.use(
   '/api/uploads',
   // helmet() defaults to same-origin, which stops the frontend (another origin) from showing
@@ -99,18 +85,11 @@ app.use(
   },
   express.static(path.join(__dirname, '../public/uploads'), {
     setHeaders: (res, filePath) => {
-      const ext = path.extname(filePath).toLowerCase();
-      // express.static defaults .mp4 to application/mp4, which browsers reject in <audio> under nosniff.
-      if (ext === '.mp4') {
-        const isAudioAttachment =
-          filePath.includes(`${path.sep}fss-attachments${path.sep}`) ||
-          filePath.includes(`${path.sep}lead-attachments${path.sep}`);
-        res.setHeader('Content-Type', isAudioAttachment ? 'audio/mp4' : 'video/mp4');
-      } else if (UPLOAD_AUDIO_MIME_BY_EXT[ext]) {
-        res.setHeader('Content-Type', UPLOAD_AUDIO_MIME_BY_EXT[ext]);
-      }
+      const mime = getUploadStaticMime(filePath);
+      if (mime) res.setHeader('Content-Type', mime);
     },
-  })
+  }),
+  serveGridFsUpload
 );
 app.use(cookieParser());
 app.use(passport.initialize());
