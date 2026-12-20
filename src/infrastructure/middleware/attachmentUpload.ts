@@ -1,7 +1,7 @@
 import multer from "multer";
 import path from "path";
 import fs from "fs";
-import crypto from "crypto";
+import { createGridFsMulterStorage, deleteGridFsFile } from "../database/shared/attachmentGridFs";
 
 export const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024; // 50MB: long call recordings
 export const ATTACHMENT_MAX_FILES = 10;
@@ -18,31 +18,21 @@ export const getAttachmentKind = (file: { mimetype: string; originalname: string
 };
 
 export interface AttachmentStore {
-  /** Folder name under public/uploads; files are served at /api/uploads/<subdir>/<file>. */
+  /** Upload sub-folder / GridFS prefix; files are served at /api/uploads/<subdir>/<file>. */
   subdir: string;
   upload: multer.Multer;
-  /** Removes a stored file; ignores files that are already gone. */
+  /** Removes a stored file from GridFS (and legacy local disk if present); ignores missing files. */
   removeFile: (fileName: string) => Promise<void>;
 }
 
-/** Disk storage for call recordings and chat screenshots in one upload sub-folder. */
+/** Persistent GridFS storage for call recordings and chat screenshots. */
 export const createAttachmentStore = (subdir: string): AttachmentStore => {
-  const dir = path.join(__dirname, "../../../public/uploads", subdir);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-  const storage = multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, dir),
-    // Random name: the uploads folder is served without auth, so URLs must not be guessable.
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname).toLowerCase().replace(/[^.a-z0-9]/g, "");
-      cb(null, `${crypto.randomUUID()}${ext}`);
-    },
-  });
+  const legacyDir = path.join(__dirname, "../../../public/uploads", subdir);
 
   return {
     subdir,
     upload: multer({
-      storage,
+      storage: createGridFsMulterStorage(subdir),
       limits: { fileSize: ATTACHMENT_MAX_BYTES, files: ATTACHMENT_MAX_FILES },
       fileFilter: (_req, file, cb) => {
         if (getAttachmentKind(file)) cb(null, true);
@@ -50,7 +40,10 @@ export const createAttachmentStore = (subdir: string): AttachmentStore => {
       },
     }),
     removeFile: async (fileName: string) => {
-      await fs.promises.unlink(path.join(dir, path.basename(fileName))).catch(() => undefined);
+      await Promise.all([
+        deleteGridFsFile(subdir, fileName),
+        fs.promises.unlink(path.join(legacyDir, path.basename(fileName))).catch(() => undefined),
+      ]);
     },
   };
 };
