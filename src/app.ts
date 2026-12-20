@@ -61,10 +61,14 @@ app.use((req, res, next) => {
 const allowedOrigins = [appConfig.frontendUrl, appConfig.frontendUrl2];
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || allowedOrigins.includes(origin)) {
+    const isLocalDevOrigin =
+      process.env.NODE_ENV === "development" &&
+      !!origin &&
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+    if (!origin || allowedOrigins.includes(origin) || isLocalDevOrigin) {
       callback(null, true);
     } else {
-      callback(new Error("Not allowed by CORS"));
+      callback(new Error(`Not allowed by CORS (origin: ${origin})`));
     }
   },
   credentials: true,
